@@ -1,13 +1,16 @@
-name: Deploy Discord Bot
+name: Deploy to Berlin (Coolify)
 
-# Deploys the Discord bot to the AWS Lightsail box (Singapore) on push to main.
-# Mirrors the app's deploy.yml: the runner rsyncs the source to the box, then
-# restarts the systemd service. The box's own config.production.json (bot token)
-# and .env are gitignored and excluded from the sync, so they're preserved.
+# Deploys the Discord bot (HAL) on every push to main. Coolify (coolify.rheo.ca) builds the
+# Dockerfile on the Berlin box (77.216.211.59) and replaces the container. This job
+# only asks Coolify to deploy, waits for it, and checks the container is running.
 #
 # Required secret:
-#   LIGHTSAIL_SSH_KEY — contents of ~/Documents/novadiem/keys/ssh/novadiem-lightsail.pem
-# Host/user/service are not secret (they already live in the app's deploy config).
+#   COOLIFY_API_TOKEN: ~/Documents/novadiem/keys/contabo/coolify-api-token.txt
+# Runtime env vars live on the Coolify app (cwt-hal-bot), not here.
+
+# Gate: this job runs only when the repo variable BERLIN_LIVE is "true". A Coolify
+# deploy starts the app, and two copies of the bot (Singapore and Berlin) must never
+# run at once. Set BERLIN_LIVE=true at cutover, after the Singapore bot is stopped.
 
 on:
   push:
@@ -15,53 +18,57 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: deploy-discord-bot
+  group: deploy-coolify
   cancel-in-progress: false
 
 env:
-  BOX_HOST: 52.76.172.45
-  BOX_USER: ubuntu
-  SERVICE: cryptowatch-discord-bot
+  COOLIFY_URL: https://coolify.rheo.ca
+  APP_UUID: ihpzg9j3grvdnonxuwca4flf   # cwt-hal-bot, project cryptowatchtools
 
 jobs:
   deploy:
+    if: vars.BERLIN_LIVE == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Configure SSH
+      - name: Ask Coolify to deploy
+        id: deploy
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.LIGHTSAIL_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "$BOX_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          set -euo pipefail
+          resp=$(curl -sS -f -X POST "$COOLIFY_URL/api/v1/deploy?uuid=$APP_UUID" -H "Authorization: Bearer $TOKEN")
+          echo "$resp"
+          dep=$(echo "$resp" | jq -r '.deployments[0].deployment_uuid')
+          test -n "$dep" && test "$dep" != null
+          echo "uuid=$dep" >> "$GITHUB_OUTPUT"
 
-      - name: Locate the bot directory on the box
-        id: dir
+      - name: Wait for the deployment
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
-          KEY="$HOME/.ssh/deploy_key"
-          TGT="$BOX_USER@$BOX_HOST"
-          DIR=$(ssh -i "$KEY" -o ConnectTimeout=15 "$TGT" "systemctl show $SERVICE -p WorkingDirectory --value" 2>/dev/null)
-          if ! ssh -i "$KEY" -o ConnectTimeout=15 "$TGT" "test -f '$DIR/main.py'" 2>/dev/null; then
-            DIR="/home/$BOX_USER/cryptowatch-discord-bot"
-          fi
-          if ! ssh -i "$KEY" -o ConnectTimeout=15 "$TGT" "test -f '$DIR/main.py'" 2>/dev/null; then
-            echo "::error::bot main.py not found on box (checked systemd WorkingDirectory and $DIR)"
-            exit 1
-          fi
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          echo "Deploying to: $DIR"
+          set -euo pipefail
+          for i in $(seq 1 150); do
+            st=$(curl -sS -f "$COOLIFY_URL/api/v1/deployments/${{ steps.deploy.outputs.uuid }}" -H "Authorization: Bearer $TOKEN" | jq -r .status)
+            echo "status: $st"
+            case "$st" in
+              finished) exit 0 ;;
+              failed|cancelled*) echo "::error::Coolify deployment $st"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for Coolify"; exit 1
 
-      - name: Sync source + restart service
+      - name: Check the container is running
+        env:
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
-          KEY="$HOME/.ssh/deploy_key"
-          DIR="${{ steps.dir.outputs.dir }}"
-          rsync -az --delete \
-            -e "ssh -i $KEY -o ConnectTimeout=15" \
-            --exclude .git --exclude .github --exclude __pycache__ --exclude '*.pyc' \
-            --exclude .env --exclude .env.production \
-            --exclude config.development.json --exclude config.production.json \
-            --exclude venv --exclude .venv --exclude logs --exclude .DS_Store \
-            ./ "$BOX_USER@$BOX_HOST:$DIR/"
-          ssh -i "$KEY" -o ConnectTimeout=15 "$BOX_USER@$BOX_HOST" \
-            "sudo systemctl restart $SERVICE && sleep 3 && systemctl is-active $SERVICE"
+          set -euo pipefail
+          for i in $(seq 1 12); do
+            st=$(curl -sS -f "$COOLIFY_URL/api/v1/applications/$APP_UUID" -H "Authorization: Bearer $TOKEN" | jq -r .status)
+            echo "app status: $st"
+            case "$st" in running*) exit 0 ;; esac
+            sleep 10
+          done
+          echo "::error::cwt-hal-bot is not running after deploy"; exit 1
+
