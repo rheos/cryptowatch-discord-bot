@@ -10,9 +10,20 @@ def load_config(config_file=None):
     if config_file is None:
         config_file = os.environ.get('CONFIG_FILE', 'config.json')
     
-    # Load base config
-    with open(config_file, 'r') as f:
-        config = json.load(f)
+    # Load base config. In a container there may be no file at all: then every
+    # setting comes from the environment (DISCORD_BOT_TOKEN, API_BASE_URL, MYSQL_*).
+    if os.path.exists(config_file):
+        with open(config_file, 'r') as f:
+            config = json.load(f)
+    else:
+        config = {}
+
+    if os.environ.get('DISCORD_BOT_TOKEN'):
+        config['bot_token'] = os.environ['DISCORD_BOT_TOKEN']
+    if os.environ.get('API_BASE_URL'):
+        config['api_base_url'] = os.environ['API_BASE_URL']
+    if not config.get('bot_token'):
+        raise RuntimeError(f"No bot token: set DISCORD_BOT_TOKEN or put bot_token in {config_file}")
     
     # Add database configuration with environment overrides
     config['database'] = {
