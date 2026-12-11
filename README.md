@@ -59,7 +59,7 @@ The example environment switcher is `switch_env.example.sh`; copy and review it 
 
 ## Operational boundaries
 
-The original deployment ran directly on an AWS EC2 host, while development used the larger CryptoWatchTools Docker environment. The Docker command from that environment is not reproducible from this repository alone.
+Production runs as a container built from this repository's `Dockerfile`; development uses the larger CryptoWatchTools Docker environment. A full deployment still needs the private configuration, the companion CryptoWatchTools API, and the MySQL schema described above, so the image alone is not a runnable service from this repository.
 
 The assistant cog delegates requests to the configured companion API. This repository does not select or call a language model directly.
 
